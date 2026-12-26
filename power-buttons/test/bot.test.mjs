@@ -338,3 +338,33 @@ const ask = JSON.stringify({ timestamp: "2026-12-26T00:00:00Z", payload: { type:
 assert.match(codexQuestion(ask).text, /Красный/);
 assert.equal(codexQuestion(ask + "\n" + JSON.stringify({ payload: { type: "function_call_output", call_id: "c1" } })), undefined);
 console.log("OK: таблицы и вопросы");
+
+// Агенты: выбор на /start, отключение и подключение, меню только для подключённых.
+{
+  const out = [];
+  let list = ["codex"];
+  const asked = [];
+  const solo = createBot({
+    api: async (method, body) => (out.push(body), { message_id: out.length }),
+    owner: () => "7",
+    state: { current: null, draft: null, notify: true },
+    save: () => {},
+    agents: () => list,
+    disableAgent: (name) => (list = list.filter((agent) => agent !== name)),
+    setupAgent: async (name) => asked.push(name),
+  });
+  const message = (text) => solo.handle({ message: { chat: { type: "private" }, from: { id: 7 }, message_id: 1, text } });
+  const tap = (data) => solo.handle({ callback_query: { id: "q", from: { id: 7 }, data, message: { chat: { type: "private" }, message_id: 1 } } });
+  const buttons = () => out.at(-1).reply_markup.inline_keyboard.flat().map((button) => button.callback_data);
+  await message("/start");
+  assert.deepEqual(buttons(), ["agent:on:claude", "agent:off:codex"]);
+  await message("/new");
+  assert.deepEqual(buttons(), ["new:codex"]);
+  await message("/model");
+  assert.ok(buttons().every((data) => data.includes(":codex:")));
+  await tap("agent:off:codex");
+  assert.deepEqual(list, ["codex"]);
+  await tap("agent:on:claude");
+  assert.deepEqual(asked, ["claude"]);
+  console.log("OK: агенты");
+}

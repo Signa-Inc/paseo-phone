@@ -55,12 +55,16 @@ $old = $null
 if (Test-Path $configFile) { $old = Get-Content $configFile -Raw -Encoding UTF8 | ConvertFrom-Json }
 
 # --- что ставить
-$useClaude = $true; $useCodex = $true; $useVoice = $true
+$agents = if ($test -and $env:PHONE_AGENTS) { $env:PHONE_AGENTS -split ',' } else { @('claude', 'codex') }
+$useVoice = $true
 if (-not $test) {
-  Write-Step 'Что ставить'
-  $useClaude = Read-Yes '   Claude Code (нужна подписка Claude)?'
-  $useCodex = Read-Yes '   Codex (нужна подписка ChatGPT)?'
-  if (-not ($useClaude -or $useCodex)) { throw 'Нужен хотя бы один агент.' }
+  Write-Step 'Какие агенты'
+  Write-Host '   1 — только Claude (нужна подписка Claude)'
+  Write-Host '   2 — только Codex (нужна подписка ChatGPT)'
+  Write-Host '   3 — оба'
+  Write-Host '   Второго можно добавить потом прямо в боте: кнопка «Агенты».'
+  do { $pick = (Read-Host '   Номер [Enter = 3]').Trim() } until ($pick -in '', '1', '2', '3')
+  if ($pick -eq '1') { $agents = @('claude') } elseif ($pick -eq '2') { $agents = @('codex') }
   $useVoice = Read-Yes '   Распознавание голосовых на компьютере (около 1,5 ГБ)?'
 }
 
@@ -118,26 +122,20 @@ if (-not $test) {
   if (-not (Find-Paseo)) { Install-Package 'Paseo.Paseo' 'Paseo' }
   if (-not (Find-Program 'git')) { Install-Package 'Git.Git' 'Git' }
   if (-not (Find-Program 'node')) { Install-Package 'OpenJS.NodeJS.LTS' 'Node.js' }
-  if ($useClaude -and -not (Find-Program 'claude')) {
-    Write-Host '   Ставлю Claude Code...'
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://claude.ai/install.ps1 | iex" | Out-Host
-    Update-Path
-    $bin = Join-Path $HOME '.local\bin'
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if ($userPath -notlike "*$bin*") { [Environment]::SetEnvironmentVariable('Path', "$userPath;$bin", 'User') }
-  }
-  if ($useCodex -and -not (Find-Program 'codex')) {
-    Write-Host '   Ставлю Codex...'
-    cmd /c 'npm install -g @openai/codex' | Out-Host
-    Update-Path
-  }
 }
-# winget и npm при неудаче не бросают ошибку, поэтому проверяем сами.
+# Папки агентов заранее в PATH: второго агента можно добавить потом без перезапуска.
 if (-not $test) {
-  $need = @('git', 'node')
-  if ($useClaude) { $need += 'claude' }
-  if ($useCodex) { $need += 'codex' }
-  $missing = @($need | Where-Object { -not (Find-Program $_) })
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  foreach ($folder in (Join-Path $HOME '.local\bin'), (Join-Path $env:APPDATA 'npm')) {
+    New-Item -ItemType Directory -Force $folder | Out-Null
+    if (($userPath -split ';') -notcontains $folder) { $userPath = "$userPath;$folder".Trim(';') }
+  }
+  [Environment]::SetEnvironmentVariable('Path', $userPath, 'User')
+  Update-Path
+}
+# winget при неудаче не бросает ошибку, поэтому проверяем сами.
+if (-not $test) {
+  $missing = @('git', 'node' | Where-Object { -not (Find-Program $_) })
   if ($missing) { throw "Не установилось: $($missing -join ', '). Проверь интернет и запусти файл ещё раз." }
 }
 $paseoDir = Find-Paseo
@@ -171,7 +169,13 @@ if ($useVoice -and -not $test) {
 
 # --- плагин и настройки
 Write-Step 'Настройка'
-if (-not $test) { $ErrorActionPreference = 'Continue'; & $paseo daemon stop 2>&1 | Out-Null; $ErrorActionPreference = 'Stop' }
+if (-not $test) {
+  # Старая служба должна остановиться, иначе останется работать прежний плагин.
+  $ErrorActionPreference = 'Continue'
+  & $paseo daemon stop 2>&1 | Out-Null
+  if ($LASTEXITCODE) { & $paseo daemon stop --force 2>&1 | Out-Null }
+  $ErrorActionPreference = 'Stop'
+}
 $zip = Join-Path $env:TEMP "paseo-phone-$PID.zip"
 [IO.File]::WriteAllBytes($zip, [Convert]::FromBase64String($payload))
 Expand-Archive $zip $target -Force
@@ -181,6 +185,7 @@ $settings = [ordered]@{
   token = $token; chat = $chat; projectsRoot = $projects
   pinned = @(if ($old) { $old.pinned })
   python = $python; ffmpeg = $ffmpeg; paseoDir = $paseoDir
+  agents = @()
 }
 [IO.File]::WriteAllText($configFile, ($settings | ConvertTo-Json), $utf8)
 
@@ -202,50 +207,11 @@ Set-Field (Get-Field $config 'plugins') 'power-buttons' ([pscustomobject]@{
 [IO.File]::WriteAllText($paseoConfig, ($config | ConvertTo-Json -Depth 20), $utf8)
 Write-Ok "Плагин: $target"
 
+# --- агенты: тот же скрипт потом добавляет второго из бота
+Write-Step 'Агенты'
+& (Join-Path $target 'tools\agents.ps1') -Add ($agents -join ',') -FromInstaller -Test:$test
+
 if (-not $test) {
-  # Правила для агентов: как написать тебе в Telegram и читать переписку.
-  $tg = Join-Path $target 'tools\tg.mjs'
-  $rules = @"
-<!-- paseo-phone:start -->
-# Telegram-бот пользователя
-
-- Перед ответом: если в папке проекта есть ``.telegram-files/journal.md``, прочитай новое (сообщения пользователя из Telegram).
-- Вопрос пользователю, когда он не у компьютера: ``node "$tg" ask "вопрос" --chat "название чата"`` (ждёт ответ до 9 минут).
-- Сообщить: то же с ``say``. Если задана переменная ``PASEO_AGENT_ID``, скрипт не нужен.
-- Не клади в сообщения ключи, токены и пароли.
-<!-- paseo-phone:end -->
-"@
-  $files = @()
-  if ($useClaude) { $files += Join-Path $HOME '.claude\CLAUDE.md' }
-  if ($useCodex) { $files += Join-Path $HOME '.codex\AGENTS.md' }
-  foreach ($file in $files) {
-    New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
-    $text = if (Test-Path $file) { [IO.File]::ReadAllText($file) } else { '' }
-    $text = [regex]::Replace($text, '(?s)\s*<!-- paseo-phone:start -->.*?<!-- paseo-phone:end -->', '')
-    [IO.File]::WriteAllText($file, ($text.TrimEnd() + "`n`n" + $rules + "`n").TrimStart(), $utf8)
-  }
-
-  # --- вход в аккаунты
-  Write-Step 'Вход в аккаунты'
-  $ErrorActionPreference = 'Continue'
-  if ($useClaude) {
-    claude auth status *> $null
-    if ($LASTEXITCODE) {
-      Write-Note 'Сейчас откроется вход в Claude в браузере.'; claude auth login
-      claude auth status *> $null
-      if ($LASTEXITCODE) { Write-Note 'Вход в Claude не выполнен. Позже набери: claude auth login' }
-    } else { Write-Ok 'Claude: вход уже есть.' }
-  }
-  if ($useCodex) {
-    codex login status *> $null
-    if ($LASTEXITCODE) {
-      Write-Note 'Сейчас откроется вход в ChatGPT в браузере.'; codex login
-      codex login status *> $null
-      if ($LASTEXITCODE) { Write-Note 'Вход в Codex не выполнен. Позже набери: codex login' }
-    } else { Write-Ok 'Codex: вход уже есть.' }
-  }
-  $ErrorActionPreference = 'Stop'
-
   # --- скрытый автозапуск
   Write-Step 'Запуск'
   $shell = New-Object -ComObject WScript.Shell

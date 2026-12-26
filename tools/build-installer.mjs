@@ -15,7 +15,9 @@ const parts = [
 for (const part of parts) {
   cpSync(join(root, "power-buttons", part), join(stage, "files", "power-buttons", part), { recursive: true });
 }
-cpSync(join(root, "tools", "tg.mjs"), join(stage, "files", "tools", "tg.mjs"));
+for (const tool of ["tg.mjs", "agents.ps1"]) {
+  cpSync(join(root, "tools", tool), join(stage, "files", "tools", tool));
+}
 const zip = join(stage, "payload.zip");
 execFileSync("powershell.exe", [
   "-NoProfile", "-Command",
