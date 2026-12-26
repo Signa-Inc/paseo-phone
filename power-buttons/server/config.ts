@@ -1,5 +1,5 @@
 // Настройки этого компьютера: их записывает установщик в ~/.paseo/phone.json.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -34,15 +34,4 @@ export function readConfig(file = join(paseoHome(), "phone.json")): Config {
     ffmpeg: String(data.ffmpeg || "ffmpeg"),
     paseoDir: String(data.paseoDir || join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "Programs", "Paseo")),
   };
-}
-
-export function saveAgents(agents: string[], file = join(paseoHome(), "phone.json")) {
-  let data: any = {};
-  try {
-    data = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
-  } catch {
-    data = {};
-  }
-  mkdirSync(paseoHome(), { recursive: true });
-  writeFileSync(file, JSON.stringify({ ...data, agents }, null, 2));
 }

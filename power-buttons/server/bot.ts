@@ -76,8 +76,6 @@ type Deps = {
   createProject: (name: string) => string;
   scratch: () => string; // новая пустая папка для чата без проекта
   agents?: () => string[]; // подключённые: claude, codex
-  disableAgent?: (name: string) => void;
-  setupAgent?: (name: string) => Promise<void>;
   pinned: string[];
   busy: () => string[];
   machine: () => Promise<string>;
@@ -99,7 +97,6 @@ type Deps = {
 const MESSAGE_LIMIT = 4000;
 
 export const COMMANDS = [
-  { command: "agents", description: "Подключить Claude или Codex" },
   { command: "status", description: "Состояние компьютера" },
   { command: "power", description: "Сон, выключение, блокировка" },
   { command: "new", description: "Новый чат" },
@@ -119,7 +116,6 @@ const MENU: Record<string, string> = {
   "🆕 Новый чат": "/new",
   "💬 Чаты": "/chats",
   "🖥 Чаты на ПК": "/pc",
-  "🧩 Агенты": "/agents",
   "🤖 Модель": "/model",
   "🔐 Разрешения": "/mode",
 };
@@ -128,7 +124,7 @@ const MENU_KEYBOARD = {
     ["💻 Состояние", "⚡ Питание"],
     ["🆕 Новый чат", "💬 Чаты"],
     ["🤖 Модель", "🔐 Разрешения"],
-    ["🖥 Чаты на ПК", "🧩 Агенты"],
+    ["🖥 Чаты на ПК"],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -139,7 +135,6 @@ const HELP = `Пиши текстом или голосом: сообщение 
 /model — модель и усилие   /mode — когда спрашивать разрешение
 /pc — открытые чаты Claude на компьютере
 /stop — остановить чат   /status — состояние компьютера
-/agents — подключить Claude или Codex
 /power — сон, выключение, блокировка   /notify — вести из приложений на ПК
 Слова «состояние», «сон», «выключи», «заблокируй», «отмена» выполняет сама Windows: лимиты не тратятся.`;
 
@@ -214,17 +209,6 @@ export function createBot(deps: Deps) {
   };
 
   const enabled = () => (deps.agents?.() ?? ["claude", "codex"]) as Provider[];
-  const showAgents = (text = "Какие агенты нужны в боте? Нажми, чтобы подключить или отключить.") =>
-    send(text, {
-      reply_markup: keyboard(
-        (["claude", "codex"] as const).map((name) => [
-          enabled().includes(name)
-            ? [`✅ ${PROVIDERS[name]} (отключить)`, "agent:off:" + name]
-            : [`➕ Подключить ${PROVIDERS[name]}`, "agent:on:" + name],
-        ]),
-      ),
-    });
-
   const choice = (provider: Provider) => state.models?.[provider] ?? DEFAULTS[provider];
   const choose = (provider: Provider, change: Partial<Choice>) =>
     update({ models: { ...state.models, [provider]: { ...choice(provider), ...change } } });
@@ -439,7 +423,6 @@ export function createBot(deps: Deps) {
         reply_markup: keyboard([enabled().map((agent) => [PROVIDERS[agent]!, "new:" + agent] as [string, string])]),
       });
     }
-    if (name === "/agents") return showAgents();
     if (name === "/chats") {
       const agents = (await listAgents()).slice(0, 12);
       if (!agents.length) return send("Чатов пока нет. Создай: /new");
@@ -471,8 +454,7 @@ export function createBot(deps: Deps) {
       update({ notify: !state.notify });
       return send(state.notify ? "Сообщения о сессиях на ПК включены." : "Выключил.");
     }
-    await send(HELP, { reply_markup: MENU_KEYBOARD });
-    if (name === "/start") await showAgents();
+    return send(HELP, { reply_markup: MENU_KEYBOARD });
   }
 
   async function button(data: string, messageId: number) {
@@ -501,19 +483,6 @@ export function createBot(deps: Deps) {
       const cwd = projectList[Number(index)];
       if (!cwd || !PROVIDERS[provider]) return send("Список устарел, начни заново: /new");
       return startDraft(provider as Provider, cwd);
-    }
-    if (kind === "agent") {
-      const [action, agent = ""] = value.split(":");
-      if (!PROVIDERS[agent]) return;
-      if (action === "on") {
-        await deps.setupAgent?.(agent);
-        return send(
-          `Открыл на компьютере окно установки ${PROVIDERS[agent]}. Если спросит вход в аккаунт, войди в браузере. Напишу, когда будет готово.`,
-        );
-      }
-      if (enabled().filter((name) => name !== agent).length === 0) return send("Это единственный агент: отключать нечего.");
-      deps.disableAgent?.(agent);
-      return showAgents(`${PROVIDERS[agent]} отключён.`);
     }
     if (kind === "nodir") {
       if (!PROVIDERS[value]) return;

@@ -5,7 +5,6 @@ import { readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { paseoHome } from "./config";
 
 const execFileAsync = promisify(execFile);
 const quote = (text: string) => `'${text.replace(/'/g, "''")}'`;
@@ -72,17 +71,4 @@ function runningIn(entrypoint: string, session: string, directory: string) {
 export function terminalChat(session: string, directory: string) {
   const found = runningIn("cli", session, directory);
   return found && { pid: found.pid, busy: found.status !== "idle", cwd: found.cwd };
-}
-
-// Установка агента и вход в аккаунт идут в видимом окне на ПК: вход нужно сделать руками.
-export async function setupAgent(name: string, config = join(paseoHome(), "config.json")) {
-  if (name !== "claude" && name !== "codex") throw new Error("Странное имя агента");
-  const plugin = JSON.parse(readFileSync(config, "utf8").replace(/^\uFEFF/, "")).plugins["power-buttons"].path;
-  const file = join(plugin, "..", "tools", "agents.ps1");
-  const args = `-NoProfile -ExecutionPolicy Bypass -File "${file}" -Add ${name}`;
-  await execFileAsync(
-    "powershell.exe",
-    ["-NoProfile", "-Command", `Start-Process powershell.exe -WindowStyle Normal -ArgumentList ${quote(args)}`],
-    { windowsHide: true, timeout: 30_000 },
-  );
 }

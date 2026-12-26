@@ -62,7 +62,7 @@ if (-not $test) {
   Write-Host '   1 — только Claude (нужна подписка Claude)'
   Write-Host '   2 — только Codex (нужна подписка ChatGPT)'
   Write-Host '   3 — оба'
-  Write-Host '   Второго можно добавить потом прямо в боте: кнопка «Агенты».'
+  Write-Host '   Второго можно добавить потом: скажи своему агенту «я купил Claude, добавь его в моего бота».'
   do { $pick = (Read-Host '   Номер [Enter = 3]').Trim() } until ($pick -in '', '1', '2', '3')
   if ($pick -eq '1') { $agents = @('claude') } elseif ($pick -eq '2') { $agents = @('codex') }
   $useVoice = Read-Yes '   Распознавание голосовых на компьютере (около 1,5 ГБ)?'

@@ -3,13 +3,13 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createBoard, type Working } from "./server/board";
-import { paseoHome, readConfig, saveAgents } from "./server/config";
+import { paseoHome, readConfig } from "./server/config";
 import { COMMANDS, createBot, poll, type BotState } from "./server/bot";
 import { createBatteryWatch, machineSummary, readPower, type Power } from "./server/machine";
 import { paseoCli } from "./server/paseo";
 import { createHandlers, createPower } from "./server/power";
 import { lastMessages, listDesktopChats, transcriptPath } from "./server/desktop";
-import { claudeSession, openDesktop, setupAgent, terminalChat } from "./server/open";
+import { claudeSession, openDesktop, terminalChat } from "./server/open";
 import { takeNotes } from "./server/outbox";
 import { chatQuestion, questionInText } from "./server/question";
 import { createProject, listProjects } from "./server/projects";
@@ -77,8 +77,6 @@ export default function contribute(server: PluginServerContext) {
     createProject: (name) => createProject(projectsRoot, name),
     scratch,
     agents: () => readConfig().agents,
-    disableAgent: (name) => saveAgents(readConfig().agents.filter((agent) => agent !== name)),
-    setupAgent,
     pinned,
     busy,
     machine: async () => machineSummary(await refreshPower()),
