@@ -1,0 +1,5 @@
+.telegram-files/
+CLAUDE.md
+dist/
+node_modules/
+.claude/
