@@ -83,3 +83,24 @@ assert.deepEqual(done, ["sleep"]);
 assert.equal(readSetting("A=1\r\nPASEO_BOT= abc \r\n", "PASEO_BOT"), "abc");
 assert.equal(readSetting("A=1", "PASEO_BOT"), "");
 console.log("OK: все проверки прошли");
+
+// Последнее слово перед сном приходит раньше самого сна, отмена его снимает.
+{
+  const { mock } = await import("node:test");
+  const { createPower } = await import("../server/power.ts");
+  const order = [];
+  const power = createPower(async (file) => order.push(file), async (text) => order.push(text));
+  const flush = async () => { for (let i = 0; i < 10; i++) await null; };
+  mock.timers.enable({ apis: ["setTimeout"] });
+  await power("hibernate");
+  mock.timers.tick(5000);
+  await flush();
+  assert.deepEqual(order.splice(0), ["💤 Ухожу в гибернацию.", "shutdown.exe"]);
+  await power("shutdown");
+  await power("cancel");
+  mock.timers.tick(60_000);
+  await flush();
+  assert.ok(!order.some((entry) => entry.startsWith("⏻")));
+  mock.timers.reset();
+  console.log("OK: сообщения перед сном");
+}

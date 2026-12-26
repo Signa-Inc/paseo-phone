@@ -13,7 +13,10 @@ const SLEEP_SCRIPT =
   "Add-Type -AssemblyName System.Windows.Forms; " +
   "[System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)";
 
-export function createPower(run: Run) {
+// Дольше этого последнее сообщение не ждём: компьютер всё равно выключится.
+const LAST_WORD_MS = 4000;
+
+export function createPower(run: Run, notify: (text: string) => Promise<unknown> = async () => {}) {
   let pending: NodeJS.Timeout | null = null;
 
   const clear = () => {
@@ -21,9 +24,19 @@ export function createPower(run: Run) {
     pending = null;
   };
 
-  const later = (file: string, args: string[]) => {
+  // Сообщение в самый последний момент, когда отменять уже поздно.
+  const lastWord = (text: string) =>
+    Promise.race([
+      notify(text).catch(console.error),
+      new Promise((done) => setTimeout(done, LAST_WORD_MS).unref()),
+    ]);
+
+  const later = (text: string, file: string, args: string[]) => {
     clear();
-    pending = setTimeout(() => run(file, args).catch(console.error), SLEEP_DELAY_MS);
+    pending = setTimeout(async () => {
+      await lastWord(text);
+      await run(file, args).catch(console.error);
+    }, SLEEP_DELAY_MS);
   };
 
   return async (action: PowerAction) => {
@@ -34,14 +47,15 @@ export function createPower(run: Run) {
     if (action === "shutdown") {
       clear();
       await run("shutdown.exe", ["/s", "/t", String(SHUTDOWN_DELAY_SECONDS)]);
+      pending = setTimeout(() => lastWord("⏻ Выключаюсь."), (SHUTDOWN_DELAY_SECONDS - 5) * 1000);
       return `Выключу компьютер через ${SHUTDOWN_DELAY_SECONDS} секунд.`;
     }
     if (action === "sleep") {
-      later("powershell.exe", ["-NoProfile", "-Command", SLEEP_SCRIPT]);
+      later("💤 Засыпаю.", "powershell.exe", ["-NoProfile", "-Command", SLEEP_SCRIPT]);
       return "Засыпаю через 5 секунд.";
     }
     if (action === "hibernate") {
-      later("shutdown.exe", ["/h"]);
+      later("💤 Ухожу в гибернацию.", "shutdown.exe", ["/h"]);
       return "Ухожу в гибернацию через 5 секунд.";
     }
     clear();
@@ -60,8 +74,7 @@ type Request = {
   minutes?: number;
 };
 
-export function createHandlers(run: Run, watcher: ReturnType<typeof createWatcher>) {
-  const power = createPower(run);
+export function createHandlers(run: Run, watcher: ReturnType<typeof createWatcher>, power = createPower(run)) {
   return async ({ action, when, minutes }: Request) => {
     if (action !== "cancel" && when === "timer") {
       watcher.arm(action, minutes ?? 30);

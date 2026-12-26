@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { createAlive } from "./server/alive";
 import { createBoard, type Working } from "./server/board";
 import { paseoHome, readConfig } from "./server/config";
 import { COMMANDS, createBot, poll, type BotState } from "./server/bot";
@@ -59,7 +60,7 @@ export default function contribute(server: PluginServerContext) {
     ...new Set([...paseoBusy.values(), ...otherSessions().map((session) => session.label)]),
   ];
 
-  const power = createPower(runProgram);
+  const power = createPower(runProgram, sendTelegram);
   const watcher = createWatcher({ busy, idleMs: readIdleMs, run: power, notify: sendTelegram });
 
   // Последнее, что Windows сказала о батарее и процессоре.
@@ -167,7 +168,7 @@ export default function contribute(server: PluginServerContext) {
   server.on("agent.permission_resolved", ({ agent }) => works(agent));
   server.on("agent.closed", ({ agent }) => rests(agent.id));
 
-  server.handle(powerRpc, createHandlers(runProgram, watcher));
+  server.handle(powerRpc, createHandlers(runProgram, watcher, power));
   server.handle(statusRpc, () => ({
     ...watcher.state(),
     machine: machineSummary(lastPower),
@@ -175,6 +176,18 @@ export default function contribute(server: PluginServerContext) {
   }));
 
   const stop = new AbortController();
+  const alive = createAlive(join(paseoHome(), "alive"), (text) => {
+    if (telegramReady()) sendTelegram(text).catch(report);
+  });
+  const beat = () => {
+    try {
+      alive();
+    } catch (error) {
+      report(error);
+    }
+  };
+  beat();
+  const heartbeat = setInterval(beat, 30_000);
   const startedAt = Date.now();
   const since = Math.max(state.finishedAt ?? startedAt, startedAt - CATCH_UP_MS);
   const tracker = createFinishTracker(since);
@@ -233,6 +246,7 @@ export default function contribute(server: PluginServerContext) {
     clearInterval(finished);
     clearInterval(battery);
     clearInterval(outbox);
+    clearInterval(heartbeat);
     watcher.disarm();
   };
 }

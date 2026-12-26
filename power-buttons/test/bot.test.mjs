@@ -359,3 +359,31 @@ console.log("OK: таблицы и вопросы");
   assert.ok(!JSON.stringify(out.at(-1)).includes("Агенты"));
   console.log("OK: агенты");
 }
+
+// Снова на связи: только после перерыва, не при перезагрузке плагина.
+{
+  const { createAlive } = await import("../server/alive.ts");
+  const told = [];
+  const beat = createAlive(join(mkdtempSync(join(tmpdir(), "alive-")), "alive"), (text) => told.push(text));
+  beat(1_000_000);
+  beat(1_030_000);
+  assert.equal(told.length, 0);
+  beat(2_000_000);
+  assert.equal(told.length, 1);
+}
+// Присланное за время сна не выполняется.
+{
+  let time = 0;
+  let calls = 0;
+  const handled = [];
+  const stop = new AbortController();
+  await poll(async (method, body) => {
+    calls++;
+    if (body.offset === -1) return [{ update_id: calls }];
+    if (calls === 2) return (time += 3_600_000), [{ update_id: 100 }]; // спали посреди запроса
+    stop.abort();
+    return [{ update_id: 200 }];
+  }, async (update) => handled.push(update.update_id), stop.signal, () => time);
+  assert.deepEqual(handled, [200]);
+  console.log("OK: сон и возвращение");
+}

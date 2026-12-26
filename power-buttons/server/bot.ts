@@ -722,20 +722,39 @@ export function createBot(deps: Deps) {
 
 // Бесконечный опрос Telegram. Всё, что накопилось, пока компьютер был выключен,
 // выбрасывается: иначе старое «выключить» сработало бы после включения.
-export async function poll(api: Api, handle: (update: any) => Promise<unknown>, signal: AbortSignal) {
+export async function poll(
+  api: Api,
+  handle: (update: any) => Promise<unknown>,
+  signal: AbortSignal,
+  now: () => number = Date.now,
+) {
   let offset: number | null = null;
   const pause = () => new Promise((done) => setTimeout(done, 5000));
+  // Один запрос длится меньше минуты. Больший перерыв значит, что компьютер спал.
+  let seen = now();
+  const slept = () => {
+    const gap = now() - seen;
+    seen = now();
+    return gap > 120_000;
+  };
   while (!signal.aborted) {
     try {
+      if (slept()) offset = null;
       if (offset === null) {
         const [last] = await api("getUpdates", { offset: -1, timeout: 0 }, signal);
         offset = last ? last.update_id + 1 : 0;
       }
       const updates = await api("getUpdates", { offset, timeout: 30 }, signal);
+      // Проснулись посреди запроса: накопившееся за сон не выполняем.
+      if (slept()) {
+        offset = null;
+        continue;
+      }
       for (const incoming of updates) {
         offset = incoming.update_id + 1;
         await handle(incoming);
       }
+      seen = now(); // долгая обработка (голосовое) не считается сном
     } catch (error) {
       if (signal.aborted) return;
       console.error(error instanceof Error ? error.message : String(error));
