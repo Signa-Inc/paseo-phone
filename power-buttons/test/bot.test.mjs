@@ -387,3 +387,15 @@ console.log("OK: таблицы и вопросы");
   assert.deepEqual(handled, [200]);
   console.log("OK: сон и возвращение");
 }
+
+// Блоки кода уходят отдельными сообщениями с копированием, кнопки — под последним.
+{
+  const { sendRich } = await import("../server/rich.ts");
+  const out = [];
+  await sendRich(async (method, body) => (out.push({ method, ...body }), { message_id: out.length }), "7",
+    "Вот текст:\n\n```powershell\nGet-Date\n```\nГотово.", { reply_markup: { x: 1 } });
+  assert.deepEqual(out.map((body) => body.text), ["Вот текст:", "Get-Date", "Готово."]);
+  assert.deepEqual(out[1].entities, [{ type: "pre", offset: 0, length: 8, language: "powershell" }]);
+  assert.deepEqual(out.map((body) => Boolean(body.reply_markup)), [false, false, true]);
+  console.log("OK: блоки для копирования");
+}

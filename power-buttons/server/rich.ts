@@ -40,7 +40,65 @@ export function keepLines(text: string) {
     .join("\n");
 }
 
+export type Segment = { code: boolean; text: string; language?: string };
+
+// Отделяет блоки кода: они уходят отдельными сообщениями, у которых в Telegram есть копирование.
+export function segments(text: string) {
+  const found: Segment[] = [];
+  let plain: string[] = [];
+  let block: { fence: string; indent: number; language: string; lines: string[] } | null = null;
+  const flush = () => {
+    const rest = plain.join("\n").trim();
+    if (rest) found.push({ code: false, text: rest });
+    plain = [];
+  };
+  const close = () => {
+    const code = block!.lines.join("\n");
+    if (code.trim()) found.push({ code: true, text: code, ...(block!.language ? { language: block!.language } : {}) });
+    block = null;
+  };
+  for (const line of text.split("\n")) {
+    if (block) {
+      const end = line.trim();
+      if (end.startsWith(block.fence) && !end.replace(/`/g, "")) close();
+      else block.lines.push(line.slice(Math.min(block.indent, line.length - line.trimStart().length)));
+      continue;
+    }
+    const open = line.match(/^(\s*)(`{3,})\s*([\w+#-]*)[^`]*$/);
+    if (!open) {
+      plain.push(line);
+      continue;
+    }
+    flush();
+    block = { indent: open[1]!.length, fence: open[2]!, language: open[3]!, lines: [] };
+  }
+  if (block) close(); // ответ оборвался внутри блока
+  flush();
+  return found;
+}
+
 export async function sendRich(api: Api, chat: string, text: string, extra: object = {}) {
+  const parts = segments(text);
+  if (!parts.some((part) => part.code)) return sendText(api, chat, text, extra);
+  const sent: any[] = [];
+  for (const [index, part] of parts.entries()) {
+    const tail = index === parts.length - 1 ? extra : {};
+    if (!part.code) {
+      sent.push(...(await sendText(api, chat, part.text, tail)));
+      continue;
+    }
+    const pieces = split(part.text, PLAIN_LIMIT);
+    for (const [at, piece] of pieces.entries()) {
+      const entity = { type: "pre", offset: 0, length: piece.length, ...(part.language ? { language: part.language } : {}) };
+      sent.push(
+        await api("sendMessage", { chat_id: chat, text: piece, entities: [entity], ...(at === pieces.length - 1 ? tail : {}) }),
+      );
+    }
+  }
+  return sent;
+}
+
+async function sendText(api: Api, chat: string, text: string, extra: object) {
   const rich = needsRich(text);
   const parts = split(text, rich ? RICH_LIMIT : PLAIN_LIMIT);
   const sent: any[] = [];
