@@ -1,5 +1,6 @@
 // Собирает dist/install.cmd: установщик и плагин внутри одного файла.
 //   node tools/build-installer.mjs
+// Номер версии берётся из power-buttons/package.json.
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +24,7 @@ execFileSync("powershell.exe", [
   "-NoProfile", "-Command",
   `Compress-Archive -Path '${join(stage, "files")}\\*' -DestinationPath '${zip}'`,
 ]);
+const { version } = JSON.parse(readFileSync(join(root, "power-buttons", "package.json"), "utf8"));
 const payload = readFileSync(zip).toString("base64");
 const script = readFileSync(join(root, "installer", "setup.ps1"), "utf8");
 rmSync(stage, { recursive: true, force: true });
@@ -32,13 +34,13 @@ const header = [
   "@echo off",
   "chcp 65001 >nul",
   'set "SELF=%~f0"',
-  `powershell -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:SELF,[Text.Encoding]::UTF8); $m='#'+'PS#'; try { & ([scriptblock]::Create($t.Substring($t.IndexOf($m)))) } catch { Write-Host ('Ошибка: '+$_) -ForegroundColor Red; exit 1 }"`,
+  `powershell -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:SELF,[Text.Encoding]::UTF8); $m='#'+'PS#'; try { . ([scriptblock]::Create($t.Substring($t.IndexOf($m)))) } catch { Write-Host ('Ошибка: '+$_) -ForegroundColor Red; exit 1 }"`,
   "set ERR=%errorlevel%",
-  'if not "%PHONE_TEST%"=="1" pause',
+  'if not "%PHONE_TEST%"=="1" if not "%PHONE_NESTED%"=="1" pause',
   "exit /b %ERR%",
   "#PS#",
 ];
-const text = [...header, `$payload = '${payload}'`, script].join("\n").replace(/\r?\n/g, "\r\n");
+const text = [...header, `$version = '${version}'`, `$payload = '${payload}'`, script].join("\n").replace(/\r?\n/g, "\r\n");
 mkdirSync(join(root, "dist"), { recursive: true });
 writeFileSync(join(root, "dist", "install.cmd"), text);
-console.log("dist/install.cmd:", Math.round(text.length / 1024), "КБ");
+console.log(`dist/install.cmd ${version}:`, Math.round(text.length / 1024), "КБ");

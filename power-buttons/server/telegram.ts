@@ -5,6 +5,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { readConfig } from "./config";
 
+// Проверка установщика подставляет свой сервер, и только на этом же компьютере.
+const TEST_API = process.env.PHONE_TELEGRAM ?? "";
+const API = /^http:\/\/127\.0\.0\.1:\d+$/.test(TEST_API) ? TEST_API : "https://api.telegram.org";
+
 const KEY_NAME = "PASEO_BOT";
 const CHAT_NAME = "PASEO_CHAT";
 const KEY_FILE = join(homedir(), "Documents", "API.txt");
@@ -49,14 +53,14 @@ const callOnce: Api = async (method, body, signal) => {
   if (!token) throw new Error("бот не настроен");
   const limit = new AbortController();
   const stop = () => limit.abort();
-  const timeout = setTimeout(stop, 45_000);
+  const form = body instanceof FormData; // файл: загружается дольше
+  const timeout = setTimeout(stop, form ? 240_000 : 45_000);
   signal?.addEventListener("abort", stop);
   let answer: any;
   try {
-    const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    const response = await fetch(`${API}/bot${token}/${method}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      ...(form ? { body } : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
       signal: limit.signal,
     });
     // При сбое Telegram присылает страницу вместо JSON: это тоже «нет связи».
@@ -83,7 +87,7 @@ export const telegramApi: Api = async (method, body, signal) => {
     } catch (error) {
       const offline = error instanceof Error && error.message === "нет связи с Telegram";
       const busy = error instanceof Busy;
-      if (!/^send(Rich)?Message$/.test(method) || !(offline || busy) || attempt >= RETRY_MS.length) throw error;
+      if (!/^send((Rich)?Message|Document)$/.test(method) || !(offline || busy) || attempt >= RETRY_MS.length) throw error;
       await new Promise((done) => setTimeout(done, busy ? error.seconds * 1000 : RETRY_MS[attempt]));
     }
   }
@@ -94,7 +98,7 @@ export async function downloadFile(fileId: string) {
   const file = await telegramApi("getFile", { file_id: fileId });
   const { token } = telegramSettings();
   try {
-    const response = await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`);
+    const response = await fetch(`${API}/file/bot${token}/${file.file_path}`);
     if (!response.ok) throw new Error();
     return Buffer.from(await response.arrayBuffer());
   } catch {

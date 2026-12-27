@@ -1,7 +1,7 @@
 // Закреплённое сообщение: кто сейчас работает на компьютере, в терминале с Paseo и в приложениях.
 import type { Api } from "./telegram";
 
-export type Working = { label: string; since: number; asks?: boolean; app?: boolean };
+export type Working = { label: string; since: number; asks?: boolean; app?: boolean; background?: boolean };
 export type BoardState = { id: number; pinned: boolean };
 
 type Deps = {
@@ -20,7 +20,9 @@ const cell = (text: string) => text.replace(/[|\\*_`\[\]<>~=$#]/g, " ").replace(
 function row(chat: Working) {
   // Метка вида «Проект · Чат (Claude)».
   const [, project = "", title = chat.label, agent = ""] = chat.label.match(/^(.*?) · (.*) \(([^()]*)\)$/) ?? [];
-  const status = chat.asks ? "🔐 ждёт ответа" : `⏳ с ${clock(chat.since)}`;
+  const status = chat.asks
+    ? "🔐 ждёт ответа"
+    : `${chat.background ? "⚙️ в фоне" : "⏳"} с ${clock(chat.since)}`;
   const name = [cell(project), cell(title)].filter(Boolean).join(" · ");
   return `| ${name} | ${cell(agent.split("/")[0]!)} | ${status} |`;
 }

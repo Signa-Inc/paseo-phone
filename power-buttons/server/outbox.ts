@@ -6,7 +6,15 @@ import { paseoHome } from "./config";
 
 export const OUTBOX = join(paseoHome(), "outbox");
 
-export type Note = { id: string; kind: "say" | "ask"; text: string; project: string; chat: string };
+export type Note = {
+  id: string;
+  kind: "say" | "ask" | "file";
+  text: string;
+  project: string;
+  chat: string;
+  files?: string[]; // полные пути, только для file
+  agent?: string; // чат Paseo, из которого отправили
+};
 
 export function takeNotes(directory = OUTBOX) {
   let files: string[] = [];

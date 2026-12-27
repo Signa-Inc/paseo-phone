@@ -2,7 +2,7 @@
 import { basename } from "node:path";
 import type { BoardState } from "./board";
 import { formatMessages, projectName, type DesktopChat, type Line } from "./desktop";
-import { saveFile } from "./files";
+import { readOutgoing, saveFile } from "./files";
 import { writeJournal } from "./journal";
 import { writeAnswer, type Note } from "./outbox";
 import { sendRich } from "./rich";
@@ -11,7 +11,7 @@ import type { Question } from "./question";
 import { makeLabel } from "./sessions";
 import type { Api } from "./telegram";
 import { intentOf, isLimit, limitNotice, type Intent } from "./text";
-import type { LaterAction } from "./watcher";
+import { NAMES, type Background, type LaterAction, type SavedPlan } from "./watcher";
 
 type Provider = "claude" | "codex";
 export type Choice = { model: string; thinking: string; mode: string };
@@ -27,6 +27,10 @@ export type BotState = {
   finishedAt?: number; // о завершениях до этого времени уже сообщили
   naming?: string | null; // ждём имя новой папки для этого агента
   moved?: Record<string, string>; // чат Paseo -> разговор, открытый на ПК
+  openOnPc?: boolean; // переносить ответившие чаты в приложение на ПК (по умолчанию да)
+  mine?: string[]; // чаты, которые запускали или вели из бота
+  plan?: SavedPlan | null; // отложенное выключение или сон
+  openLater?: string[]; // открыть на ПК, когда закончат: переживает перезагрузку плагина
 };
 
 export const DEFAULTS: Record<Provider, Choice> = {
@@ -92,6 +96,10 @@ type Deps = {
   terminalChat: (session: string) => { pid: number; busy: boolean; cwd: string } | undefined;
   closeTerminal: (pid: number) => void;
   openDesktop: (session: string, cwd: string) => Promise<void>;
+  backgroundRunning?: (session: string) => boolean;
+  keepBackground?: (chat: string) => void;
+  dropBackground?: (chat: string) => void;
+  confirmed?: () => void; // нажата кнопка проверки из установщика
 };
 
 const MESSAGE_LIMIT = 4000;
@@ -106,6 +114,7 @@ export const COMMANDS = [
   { command: "mode", description: "Когда спрашивать разрешение" },
   { command: "stop", description: "Остановить чат" },
   { command: "notify", description: "Вести из приложений на ПК" },
+  { command: "settings", description: "Настройки" },
   { command: "help", description: "Подсказка" },
 ];
 
@@ -118,24 +127,27 @@ const MENU: Record<string, string> = {
   "🖥 Чаты на ПК": "/pc",
   "🤖 Модель": "/model",
   "🔐 Разрешения": "/mode",
+  "⚙️ Настройки": "/settings",
 };
 const MENU_KEYBOARD = {
   keyboard: [
     ["💻 Состояние", "⚡ Питание"],
     ["🆕 Новый чат", "💬 Чаты"],
     ["🤖 Модель", "🔐 Разрешения"],
-    ["🖥 Чаты на ПК"],
+    ["🖥 Чаты на ПК", "⚙️ Настройки"],
   ],
   resize_keyboard: true,
   is_persistent: true,
 };
 
 const HELP = `Пиши текстом или голосом: сообщение уйдёт в выбранный чат. Фото и файлы тоже можно.
+Нужен файл с компьютера: попроси чат «скинь файл мне в бота» (до 50 МБ).
 /new — новый чат   /chats — выбрать чат
 /model — модель и усилие   /mode — когда спрашивать разрешение
 /pc — открытые чаты Claude на компьютере
 /stop — остановить чат   /status — состояние компьютера
 /power — сон, выключение, блокировка   /notify — вести из приложений на ПК
+/settings — настройки: открывать ли чаты на ПК
 Слова «состояние», «сон», «выключи», «заблокируй», «отмена» выполняет сама Windows: лимиты не тратятся.`;
 
 const PROVIDERS: Record<string, string> = { claude: "Claude", codex: "Codex" };
@@ -178,7 +190,6 @@ export function createBot(deps: Deps) {
   // Сообщения от агентов на ПК: ответ на них идёт в журнал их проекта, а не в чат Paseo.
   const byNote = new Map<number, ChatNote>();
   const movedNotes = new Map<string, ChatNote>(); // разговоры, переехавшие из Paseo на ПК
-  const openLater = new Set<string>(); // открыть на ПК, когда агент закончит
   const terminalCwd = new Map<string, string>(); // разговор из терминала -> его папка
 
   const desk = (provider: string, id: string) =>
@@ -208,6 +219,13 @@ export function createBot(deps: Deps) {
     deps.save(state);
   };
 
+  // Был ли чат в очереди «открыть, когда закончит»; из очереди он убирается.
+  const unqueue = (agentId: string) => {
+    const queued = Boolean(state.openLater?.includes(agentId));
+    if (queued) update({ openLater: state.openLater!.filter((id) => id !== agentId) });
+    return queued;
+  };
+
   const enabled = () => (deps.agents?.() ?? ["claude", "codex"]) as Provider[];
   const choice = (provider: Provider) => state.models?.[provider] ?? DEFAULTS[provider];
   const choose = (provider: Provider, change: Partial<Choice>) =>
@@ -217,6 +235,11 @@ export function createBot(deps: Deps) {
 
   const agentLabel = (agent: { cwd: string; title?: string | null; name?: string; provider: string }) =>
     makeLabel(agent.cwd, agent.title ?? agent.name, PROVIDERS[agent.provider.split("/")[0]!] ?? agent.provider);
+
+  const opensOnPc = () => state.openOnPc !== false;
+  // Чаты, начатые в приложении Paseo и ни разу не тронутые из бота, сами на ПК не переезжают.
+  const claim = (agentId: string) =>
+    update({ mine: [...(state.mine ?? []).filter((id) => id !== agentId), agentId].slice(-100) });
 
   const takeFiles = () => {
     const files = state.files ?? [];
@@ -243,8 +266,9 @@ export function createBot(deps: Deps) {
       "--cwd", cwd, "--title", title, "--no-wait", "--json", ...images, "--", prompt,
     ]);
     update({ current: created.agentId, draft: null });
+    claim(created.agentId);
     writeJournal(cwd, "пользователь из Telegram", title, text);
-    await send(`▶️ Начал: ${agentLabel({ cwd, title, provider })}\n${model}, ${thinking}`, desk(provider, created.agentId), created.agentId);
+    await send(`▶️ Начал: ${agentLabel({ cwd, title, provider })}\n${model}, ${thinking}`, opensOnPc() ? {} : desk(provider, created.agentId), created.agentId);
     return created.agentId as string;
   }
 
@@ -264,7 +288,7 @@ export function createBot(deps: Deps) {
       );
     }
     const asked = note.question ? `\n\nТы спросил меня:\n${note.question}\n\nЭто мой ответ на вопрос.` : "";
-    note.copyId = await startChat("claude", chat.project, text, copyContext(chat) + asked, "Копия: " + chat.title.slice(0, 50));
+    note.copyId = await startChat("claude", chat.project, text, copyContext(chat) + asked, "Копия: " + chat.title.replace(/^(Копия: )+/, "").slice(0, 50));
   }
 
   async function sendToChat(agentId: string, text: string): Promise<unknown> {
@@ -282,6 +306,7 @@ export function createBot(deps: Deps) {
     const { prompt, images } = withFiles(text, takeFiles());
     await cli(["send", agentId, "--no-wait", "--json", "--behavior=steer", ...images, "--prompt=" + prompt]);
     update({ current: agentId, draft: null });
+    claim(agentId);
     const agent = (await listAgents()).find((entry) => entry.id === agentId);
     if (agent) writeJournal(agent.cwd, "пользователь из Telegram", agent.name, text);
   }
@@ -295,7 +320,8 @@ export function createBot(deps: Deps) {
     await deps.openDesktop(found.session, found.cwd);
     update({
       moved: { ...state.moved, [agentId]: found.session },
-      ...(state.current === agentId ? { current: null } : {}),
+      // Когда чаты открываются сами, переписка с телефона не должна обрываться.
+      ...(state.current === agentId && !opensOnPc() ? { current: null } : {}),
     });
     return send("🖥 Открыл чат в приложении Claude на ПК. В Paseo он убран в архив.");
   }
@@ -327,20 +353,33 @@ export function createBot(deps: Deps) {
       });
     }
     if (running && kind === "deskwait") {
-      openLater.add(value);
+      unqueue(value);
+      update({ openLater: [...(state.openLater ?? []), value] });
       return send("Открою на ПК, как только закончит.");
     }
-    openLater.delete(value);
+    unqueue(value);
     if (running) await cli(["stop", value, "--json"]);
     return moveToDesktop(value);
   }
 
   async function startDraft(provider: Provider, cwd: string) {
     update({ draft: { provider, cwd }, current: null, naming: null });
-    const { model, thinking } = choice(provider);
     const where = basename(cwd).startsWith("scratch-") ? "без папки" : `в «${basename(cwd)}»`;
-    return send(`Новый чат ${PROVIDERS[provider]} ${where} (${model}, ${thinking}). Напиши задачу.`);
+    return askModel(provider, `Новый чат ${PROVIDERS[provider]} ${where}.`);
   }
+
+  // Модель спрашиваем у каждого нового чата. Задачу можно написать и сразу: возьмётся отмеченная.
+  const askModel = (provider: Provider, head: string) => {
+    const models = provider === "claude" ? CLAUDE_MODELS : CODEX_MODELS;
+    return send(`${head}
+Какую модель взять? Можно сразу написать задачу: возьму отмеченную.`, {
+      reply_markup: keyboard(
+        pairs(
+          models.map(([name, id]) => [(choice(provider).model === id ? "✅ " : "") + name, `use-model:${provider}:${id}`] as [string, string]),
+        ),
+      ),
+    });
+  };
 
   async function deliver(text: string, repliedTo?: number) {
     const note = repliedTo === undefined ? undefined : byNote.get(repliedTo);
@@ -362,6 +401,8 @@ export function createBot(deps: Deps) {
   async function targetProject(repliedTo?: number) {
     const agentId = (repliedTo === undefined ? undefined : byMessage.get(repliedTo)) ?? state.current;
     if (state.draft && !(repliedTo !== undefined && byMessage.has(repliedTo))) return state.draft.cwd;
+    const moved = agentId ? state.moved?.[agentId] : undefined;
+    if (moved) return deps.desktopChats().find((chat) => chat.id === moved)?.project;
     return (await listAgents()).find((agent) => agent.id === agentId)?.cwd;
   }
 
@@ -416,6 +457,26 @@ export function createBot(deps: Deps) {
       ),
     });
 
+  const showSettings = () =>
+    send(
+      "Настройки.\n\nОткрывать чаты на ПК: когда чат из бота ответил, он переезжает в приложение Claude. " +
+        "Следующее сообщение с телефона продолжит его копией, которая помнит последние сообщения.",
+      {
+        reply_markup: keyboard([
+          [[`${opensOnPc() ? "✅" : "⬜"} Открывать чаты на ПК`, "set:open"]],
+          [[`${state.notify ? "✅" : "⬜"} Вести из приложений на ПК`, "set:notify"]],
+        ]),
+      },
+    );
+
+  // Можно ли открыть ответивший чат на ПК без нажатия кнопки.
+  function opensByItself(agent: BotAgent) {
+    if (!opensOnPc() || !state.mine?.includes(agent.id) || !agent.provider.startsWith("claude")) return false;
+    const found = deps.claudeSession(agent.id);
+    // Пока у чата что-то идёт в фоне, переносить нельзя: архив остановил бы задачу.
+    return Boolean(found && !deps.backgroundRunning?.(found.session));
+  }
+
   async function command(name: string) {
     update({ naming: null }); // любая команда отменяет ввод имени папки
     if (name === "/new") {
@@ -447,6 +508,7 @@ export function createBot(deps: Deps) {
         reply_markup: keyboard(chats.map((chat) => [[`${projectName(chat.project)} · ${chat.title}`, "pc:" + chat.id]])),
       });
     }
+    if (name === "/settings") return showSettings();
     if (name === "/model") return showModels();
     if (name === "/mode") return showModes();
     if (name === "/power") return send("Компьютер:", { reply_markup: keyboard(POWER_BUTTONS) });
@@ -507,7 +569,7 @@ export function createBot(deps: Deps) {
           current: null,
           naming: null,
         });
-        return send(`Копия чата «${label}» готова. Напиши, что делать дальше.`);
+        return askModel("claude", `Копия чата «${label}» готова.`);
       }
       const history = formatMessages(deps.desktopHistory(chat.id, 6), 900) || "Сообщений пока нет.";
       await post(`🖥 ${label}\n\n${history}`);
@@ -519,12 +581,40 @@ export function createBot(deps: Deps) {
       byNote.set(message.message_id, { project: chat.project, chat: chat.title, chatId: chat.id });
       return;
     }
+    if (kind === "check") {
+      deps.confirmed?.();
+      return send("✅ Бот работает: нажатие дошло до компьютера, ответ вернулся. Начни с /new или /help.");
+    }
+    if (kind === "set") {
+      if (value === "open") update({ openOnPc: !opensOnPc() });
+      if (value === "notify") update({ notify: !state.notify });
+      return showSettings();
+    }
+    if (kind === "bg") {
+      const [answer, chat = ""] = value.split(":");
+      if (answer === "keep") {
+        deps.keepBackground?.(chat);
+        return send("Жду дальше. Если задача не закончится, через полчаса спрошу снова.");
+      }
+      deps.dropBackground?.(chat);
+      const busy = deps.busy();
+      return send(
+        "Эту задачу больше не жду." +
+          (busy.length ? "\n\nЕщё работают:\n" + busy.join("\n") : "\n\nОстальные закончили."),
+      );
+    }
     if (kind.startsWith("desk")) return openButton(kind, value);
     if (kind === "use") {
       const agent = (await listAgents()).find((entry) => entry.id === value);
       if (!agent) return send("Этого чата уже нет: /chats");
       update({ current: agent.id, draft: null, naming: null });
       return send("Пишешь в: " + agentLabel(agent), desk(agent.provider, agent.id), agent.id);
+    }
+    if (kind === "use-model") {
+      const [provider = "", model = ""] = value.split(":");
+      if (!PROVIDERS[provider]) return;
+      choose(provider as Provider, { model });
+      return send(`Модель: ${model}, ${choice(provider as Provider).thinking}.` + (state.draft ? " Напиши задачу." : " Запомнил."));
     }
     if (kind === "model" || kind === "effort" || kind === "mode") {
       const [provider = "", id = ""] = value.split(":") as [Provider, string];
@@ -610,11 +700,11 @@ export function createBot(deps: Deps) {
 
     async turnEnded(agent: BotAgent, outcome: { kind: string; error?: { message: string } }) {
       const label = agentLabel(agent);
-      const open = openLater.delete(agent.id);
-      const then = async () => {
+      const asked = unqueue(agent.id);
+      const then = async (open = asked) => {
         if (open) await moveToDesktop(agent.id).catch((error) => send("Не получилось открыть на ПК: " + error.message));
       };
-      const extra = open ? {} : desk(agent.provider, agent.id);
+      const extra = asked ? {} : desk(agent.provider, agent.id);
       if (outcome.kind === "canceled") return then();
       if (outcome.kind === "failed") {
         const reason = outcome.error?.message ?? "ошибка";
@@ -628,8 +718,9 @@ export function createBot(deps: Deps) {
       // Claude иногда присылает сообщение о лимите обычным коротким ответом.
       const limited = reply.length < 300 && isLimit(reply);
       writeJournal(agent.cwd, "агент", agent.title ?? "чат", reply);
-      await post(`${limited ? "❌" : "✅"} ${label}\n\n${limited ? limitNotice(reply) : reply}`, extra, agent.id);
-      await then();
+      const open = asked || (!limited && opensByItself(agent));
+      await post(`${limited ? "❌" : "✅"} ${label}\n\n${limited ? limitNotice(reply) : reply}`, open ? {} : extra, agent.id);
+      await then(open);
     },
 
     async permission(agent: BotAgent, request: PermissionRequest) {
@@ -659,6 +750,19 @@ export function createBot(deps: Deps) {
 
     send,
 
+    // Перед сном или выключением: задача в фоне идёт слишком долго.
+    askBackground(task: Background, minutes: number, action: LaterAction) {
+      const waits = action === "notify" ? "уведомлением" : `действием «${NAMES[action]}»`;
+      return send(
+        `❓ ${task.label}\nУже ${minutes} мин идёт задача в фоне, из-за неё жду с ${waits}. Она ещё актуальна?`,
+        {
+          reply_markup: keyboard([[["Да, ещё полчаса", "bg:keep:" + task.chat], ["Нет, не ждать", "bg:drop:" + task.chat]]]),
+        },
+      );
+    },
+
+    savePlan: (plan: SavedPlan | null) => update({ plan }),
+
     saveBoard: (board: BoardState) => update({ board }),
 
     remember: (finishedAt: number) => update({ finishedAt: Math.max(finishedAt, state.finishedAt ?? 0) }),
@@ -679,6 +783,34 @@ export function createBot(deps: Deps) {
           ...(note.kind === "ask" ? { answerId: note.id } : {}),
         });
       }
+    },
+
+    // Файлы от агента. Он ждёт итог, поэтому ошибка возвращается ему, а не теряется.
+    async files(note: Note) {
+      const done: string[] = [];
+      const failed: string[] = [];
+      const agent = note.agent
+        ? await listAgents().then((list) => list.find((entry) => entry.id === note.agent)).catch(() => undefined)
+        : undefined;
+      const label = agent ? agentLabel(agent) : makeLabel(note.project, note.chat, "на ПК");
+      for (const path of note.files ?? []) {
+        try {
+          const file = readOutgoing(path);
+          const form = new FormData();
+          form.append("chat_id", deps.owner());
+          form.append("caption", [`📎 ${label}`, done.length ? "" : note.text].filter(Boolean).join("\n\n").slice(0, 1024));
+          form.append("document", file);
+          const message = await api("sendDocument", form);
+          // Ответ на файл попадает в тот же чат, что и ответ на обычное сообщение.
+          if (note.agent) byMessage.set(message.message_id, note.agent);
+          else byNote.set(message.message_id, { project: note.project, chat: note.chat });
+          done.push(path);
+        } catch (error) {
+          failed.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (done.length) writeJournal(note.project, "агент", agent?.name ?? note.chat, "Отправил в Telegram файлы:\n" + done.join("\n"));
+      writeAnswer(note.id, JSON.stringify({ done, failed }), deps.outbox);
     },
 
     // Сессия из приложения закончила работу: на это тоже можно ответить.
@@ -727,6 +859,7 @@ export async function poll(
   handle: (update: any) => Promise<unknown>,
   signal: AbortSignal,
   now: () => number = Date.now,
+  health?: { ok: () => void; fail: (error: string) => void },
 ) {
   let offset: number | null = null;
   const pause = () => new Promise((done) => setTimeout(done, 5000));
@@ -743,8 +876,10 @@ export async function poll(
       if (offset === null) {
         const [last] = await api("getUpdates", { offset: -1, timeout: 0 }, signal);
         offset = last ? last.update_id + 1 : 0;
+        health?.ok();
       }
       const updates = await api("getUpdates", { offset, timeout: 30 }, signal);
+      health?.ok();
       // Проснулись посреди запроса: накопившееся за сон не выполняем.
       if (slept()) {
         offset = null;
@@ -757,7 +892,9 @@ export async function poll(
       seen = now(); // долгая обработка (голосовое) не считается сном
     } catch (error) {
       if (signal.aborted) return;
-      console.error(error instanceof Error ? error.message : String(error));
+      const reason = error instanceof Error ? error.message : String(error);
+      console.error(reason);
+      health?.fail(reason);
       await pause();
     }
   }

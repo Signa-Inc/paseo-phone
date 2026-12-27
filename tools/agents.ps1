@@ -1,7 +1,7 @@
 ﻿# Подключает или отключает агента в боте: Claude и Codex.
 #   powershell -ExecutionPolicy Bypass -File agents.ps1 -Add claude
 #   powershell -ExecutionPolicy Bypass -File agents.ps1 -Remove codex
-param([string]$Add = '', [string]$Remove = '', [switch]$FromInstaller, [switch]$Test, [switch]$Window)
+param([string]$Add = '', [string]$Remove = '', [switch]$FromInstaller, [switch]$Test, [switch]$Window, [switch]$Update)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -63,7 +63,8 @@ function Save-Rules($name) {
 
 - Перед ответом: если в папке проекта есть ``.telegram-files/journal.md``, прочитай новое (сообщения пользователя из Telegram).
 - Вопрос пользователю, когда он не у компьютера: ``node "$tg" ask "вопрос" --chat "название чата"`` (ждёт ответ до 9 минут).
-- Сообщить: то же с ``say``. Если задана переменная ``PASEO_AGENT_ID``, скрипт не нужен.
+- Сообщить: то же с ``say``. Если задана переменная ``PASEO_AGENT_ID``, для вопросов и сообщений скрипт не нужен.
+- Файл пользователю в бота: ``node "$tg" file "полный путь" --text "подпись" --chat "название чата"`` (можно несколько путей, каждый до 50 МБ, таймаут 10 минут). Нужен и при ``PASEO_AGENT_ID``. Отправляй, когда он просит файл или пишет из Telegram, а результат работы — файл. Успех только если скрипт написал «Отправлено».
 - Если пользователь просит добавить Claude или Codex в бота (например, купил подписку): ``powershell -ExecutionPolicy Bypass -File "$PSCommandPath" -Window -Add claude`` (или ``-Add codex``; отключить: ``-Remove``). Откроется окно, где он войдёт в аккаунт. Службу Paseo не перезапускай.
 - Текст, команду или код, которые пользователю нужно скопировать, пиши в блоке кода (тройные обратные кавычки): в боте такой блок копируется.
 - Не клади в сообщения ключи, токены и пароли.
@@ -102,7 +103,8 @@ function Install-Agent($name) {
 try {
   $done = @()
   foreach ($name in Get-Names $Add) {
-    if (-not $Test) { Install-Agent $name; Save-Rules $name }
+    # При обновлении агенты уже стоят: только освежаем правило.
+    if (-not $Test) { if (-not $Update) { Install-Agent $name }; Save-Rules $name }
     Save-Agents (@(Get-Agents (Read-Settings)) + $name | Select-Object -Unique)
     $done += "✅ $($titles[$name]) подключён"
   }

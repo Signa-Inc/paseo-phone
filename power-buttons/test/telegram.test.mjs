@@ -26,4 +26,13 @@ assert.deepEqual(waits, [2000, 7000, 30_000]);
 // Настоящая ошибка не повторяется.
 answers.push(() => Response.json({ ok: false, error_code: 400, description: "Bad Request" }));
 await assert.rejects(telegramApi("sendMessage", {}), /Bad Request/);
+
+// Файл уходит формой, а не JSON.
+let request;
+globalThis.fetch = async (url, init) => ((request = init), Response.json({ ok: true, result: { message_id: 2 } }));
+const form = new FormData();
+form.set("document", new Blob(["x"]), "a.txt");
+await telegramApi("sendDocument", form);
+assert.equal(request.body, form);
+assert.equal(request.headers, undefined);
 console.log("OK: связь с Telegram проверена");

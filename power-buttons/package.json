@@ -2,7 +2,7 @@
   "name": "power-buttons",
   "private": true,
   "type": "module",
-  "version": "0.0.0",
+  "version": "1.5.0",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",

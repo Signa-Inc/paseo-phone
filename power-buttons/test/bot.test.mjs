@@ -37,7 +37,10 @@ let agentStatus = "idle";
 let terminal;
 const closed = [];
 const opened = [];
-const state = { current: null, draft: null, notify: true };
+const state = { current: null, draft: null, notify: true, openOnPc: false };
+let inBackground = false;
+const kept = [];
+const dropped = [];
 const bot = createBot({
   api, cli, state, save: () => {}, owner: () => "7",
   projects: () => [project], pinned: [project],
@@ -47,6 +50,7 @@ const bot = createBot({
   claudeSession: (id) => (id === "agent-1234-5678" ? { session: "cli-1", cwd: project } : undefined),
   terminalChat: () => terminal, closeTerminal: (pid) => closed.push(pid),
   openDesktop: async (session) => void opened.push(session),
+  backgroundRunning: () => inBackground, keepBackground: (chat) => kept.push(chat), dropBackground: (chat) => dropped.push(chat),
   download: async () => Buffer.from("x"), transcribe: async () => heard,
   power: async (action) => (power.push(action), "сделано"), arm: () => {}, disarm: () => {},
 });
@@ -64,6 +68,10 @@ assert.deepEqual([sent.length, calls.length, power.length], [0, 0, 0]);
 // Новый чат: агент -> проект -> задача. Текст с дефиса не станет параметром команды.
 await press("new:claude");
 await press("dir:claude:0");
+assert.match(sent.at(-1).text, /Какую модель/);
+await press("use-model:claude:claude-sonnet-5-6");
+assert.match(sent.at(-1).text, /claude-sonnet-5-6[\s\S]*Напиши задачу/);
+assert.equal(state.models.claude.model, "claude-sonnet-5-6");
 await say("--help me");
 assert.deepEqual(calls.at(-1).slice(-2), ["--", "--help me"]);
 assert.match(sent.at(-1).text, /Начал: Racing/);
@@ -295,6 +303,7 @@ agentStatus = "running";
 await press("desk:agent-1234-5678");
 assert.equal(sent.at(-1).reply_markup.inline_keyboard.length, 2);
 await press("deskwait:agent-1234-5678");
+assert.deepEqual(state.openLater, [agent.id]); // записано в настройки, перезагрузку переживёт
 assert.equal(opened.length, 0);
 agentStatus = "idle";
 state.current = agent.id;
@@ -317,6 +326,75 @@ await press("desk:s:term-1");
 assert.deepEqual([closed.length, opened.length], [0, 1]);
 await press("deskstop:s:term-1");
 assert.deepEqual([closed, opened.at(-1)], [[42], "term-1"]);
+// Настройка «открывать на ПК»: по умолчанию включена, переключается кнопкой.
+delete state.openOnPc;
+await say("⚙️ Настройки");
+assert.equal(sent.at(-1).reply_markup.inline_keyboard[0][0].text, "✅ Открывать чаты на ПК");
+await press("set:open");
+assert.equal(state.openOnPc, false);
+await press("set:open");
+assert.equal(state.openOnPc, true);
+
+// Ответивший чат из бота открывается сам, кроме случая с задачей в фоне.
+terminal = undefined;
+state.moved = {};
+state.mine = [agent.id];
+state.current = agent.id;
+let openedBefore = opened.length;
+inBackground = true;
+await bot.turnEnded(agent, { kind: "completed" });
+assert.equal(opened.length, openedBefore);
+inBackground = false;
+await bot.turnEnded(agent, { kind: "canceled" });
+assert.equal(opened.length, openedBefore);
+await bot.turnEnded(agent, { kind: "completed" });
+assert.equal(opened.length, openedBefore + 1);
+assert.equal(state.current, agent.id); // писать с телефона можно дальше
+assert.equal(sent.at(-2).reply_markup, undefined);
+
+// Чат, который из бота не трогали, остаётся в Paseo.
+state.mine = [];
+openedBefore = opened.length;
+await bot.turnEnded(agent, { kind: "completed" });
+assert.equal(opened.length, openedBefore);
+
+// Долгая задача в фоне: вопрос с двумя кнопками.
+await bot.askBackground({ chat: "chat-9", label: "Racing · Замер (Claude)", since: 0 }, 31, "shutdown");
+assert.match(sent.at(-1).text, /31 мин[\s\S]*выключение/);
+assert.deepEqual(sent.at(-1).reply_markup.inline_keyboard[0].map((b) => b.callback_data), ["bg:keep:chat-9", "bg:drop:chat-9"]);
+await press("bg:keep:chat-9");
+await press("bg:drop:chat-9");
+assert.deepEqual([kept, dropped], [["chat-9"], ["chat-9"]]);
+
+// Файл от агента: уходит документом, ответ на него попадает в тот же чат, ключи не уходят.
+{
+  const { takeNotes } = await import("../server/outbox.ts");
+  const forms = [];
+  const box = join(root, "files-outbox");
+  const asked = [];
+  const filesBot = createBot({
+    api: async (method, body) => (body instanceof FormData && forms.push({ method, body }), { message_id: 900 + forms.length }),
+    cli: async (args) => (asked.push(args), args[0] === "ls" ? [{ id: "a-1", name: "Сборка", provider: "claude/x", cwd: project, status: "idle" }] : {}),
+    owner: () => "7", state: { current: null, draft: null, notify: true }, save: () => {}, outbox: box,
+  });
+  const apk = join(project, "игра.apk");
+  writeFileSync(apk, "данные");
+  writeFileSync(join(project, ".env.test"), "KEY=1");
+  const paths = [apk, join(project, ".env.test"), join(project, "нет.zip"), project];
+  await filesBot.files({ id: "f1", kind: "file", text: "Готово", chat: "x", project, files: paths, agent: "a-1" });
+  assert.deepEqual(forms.map((form) => form.method), ["sendDocument"]);
+  const { body } = forms[0];
+  assert.equal(body.get("chat_id"), "7");
+  assert.equal(body.get("document").name, "игра.apk");
+  assert.equal(await body.get("document").text(), "данные");
+  assert.equal(body.get("caption"), "📎 Racing · Сборка (Claude)\n\nГотово");
+  const outcome = JSON.parse(readFileSync(join(box, "f1.answer"), "utf8"));
+  assert.deepEqual(outcome.done, [apk]);
+  assert.match(outcome.failed.join("\n"), /ключами[\s\S]*файла нет[\s\S]*это папка/);
+  await filesBot.handle({ message: { text: "спасибо", from: { id: 7 }, chat: { type: "private" }, reply_to_message: { message_id: 901 } } });
+  assert.equal(asked.find((args) => args[0] === "send")[1], "a-1");
+  assert.deepEqual(takeNotes(box), []);
+}
 console.log("OK: бот проверен");
 
 // Таблицы и переносы строк.
@@ -398,4 +476,25 @@ console.log("OK: таблицы и вопросы");
   assert.deepEqual(out[1].entities, [{ type: "pre", offset: 0, length: 8, language: "powershell" }]);
   assert.deepEqual(out.map((body) => Boolean(body.reply_markup)), [false, false, true]);
   console.log("OK: блоки для копирования");
+}
+
+// Установщик видит, на связи ли бот, и дошло ли нажатие кнопки.
+{
+  const { createHealth } = await import("../server/health.ts");
+  const file = join(mkdtempSync(join(tmpdir(), "health-")), "health.json");
+  const read = () => JSON.parse(readFileSync(file, "utf8"));
+  const health = createHealth(file, () => 5);
+  assert.deepEqual(read(), { startedAt: 5, polledAt: 0, confirmedAt: 0, error: "" });
+  const stop = new AbortController();
+  await poll(async () => (stop.abort(), []), async () => {}, stop.signal, Date.now, health);
+  assert.equal(read().polledAt, 5);
+  health.fail("Telegram: Conflict");
+  assert.equal(read().error, "Telegram: Conflict");
+  const checked = createBot({ api, cli, owner: () => "7", state: {}, save: () => {}, confirmed: health.confirm });
+  const tap = (id) => checked.handle({ callback_query: { id: "c", data: "check", from: { id }, message: { chat: { type: "private" } } } });
+  await tap(8);
+  assert.equal(read().confirmedAt, 0);
+  await tap(7);
+  assert.equal(read().confirmedAt, 5);
+  console.log("OK: проверка связи");
 }

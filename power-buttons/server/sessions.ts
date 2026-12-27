@@ -10,6 +10,7 @@ export type BusySession = {
   project?: string; // папка проекта
   chat?: string; // ID чата Claude
   terminal?: boolean; // запущен в терминале, а не в приложении
+  background?: number; // ответил, но запущенное им в фоне идёт с этого времени
 };
 
 // Codex без единой записи столько времени считаем остановленным (или ждущим ответа).
@@ -35,7 +36,11 @@ function isAlive(pid: number) {
 }
 
 // Claude Code (приложение и CLI): по файлу на каждый запущенный процесс.
-export function busyClaude(directory: string, alive: (pid: number) => boolean = isAlive) {
+export function busyClaude(
+  directory: string,
+  alive: (pid: number) => boolean = isAlive,
+  pending: (chat: string, since: number) => number = () => 0,
+) {
   const busy: BusySession[] = [];
   let files: string[] = [];
   try {
@@ -46,9 +51,12 @@ export function busyClaude(directory: string, alive: (pid: number) => boolean = 
   for (const file of files) {
     try {
       const session = JSON.parse(readFileSync(join(directory, file), "utf8"));
-      // idle: закончил. waiting: ждёт твоего ответа. Всё остальное считаем работой.
-      if (session.status === "idle" || session.status === "waiting") continue;
       if (!alive(session.pid)) continue;
+      // idle: ответил. waiting: ждёт твоего ответа. Всё остальное считаем работой.
+      const rests = session.status === "idle" || session.status === "waiting";
+      // Ответил, но запустил что-то в фоне и ждёт: это тоже работа.
+      const background = rests ? pending(session.sessionId, Number(session.startedAt ?? 0)) : 0;
+      if (rests && !background) continue;
       busy.push({
         key: "claude:" + file,
         label: makeLabel(session.cwd, session.name, "Claude"),
@@ -56,6 +64,7 @@ export function busyClaude(directory: string, alive: (pid: number) => boolean = 
         project: session.cwd,
         chat: session.sessionId,
         terminal: session.entrypoint === "cli",
+        ...(background ? { background } : {}),
       });
     } catch {
       // Файл переписывается прямо сейчас: значит, сессия жива и что-то делает.

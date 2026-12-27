@@ -1,12 +1,13 @@
 // Проверка без настоящего сна и выключения: вместо Windows стоят «заглушки».
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_LIMIT_MS, createBackground } from "../server/background.ts";
 import { createPower } from "../server/power.ts";
 import { readSetting } from "../server/telegram.ts";
 import { busyClaude, busyCodex } from "../server/sessions.ts";
-import { createWatcher, QUIET_MS, WARNING_MS } from "../server/watcher.ts";
+import { ASK_MS, createWatcher, QUIET_MS, survives, WARNING_MS } from "../server/watcher.ts";
 
 // 1. Кнопки «сейчас».
 const calls = [];
@@ -35,6 +36,32 @@ writeFileSync(join(codex, "2026", "working.jsonl"),
 writeFileSync(join(codex, "index"), JSON.stringify({ id: "abc", thread_name: "Дрифт" }) + "\n");
 const found = busyCodex(join(codex, "2026"), join(codex, "index"));
 assert.deepEqual(found.map((s) => s.label), ["Racing · Дрифт (Codex)"]);
+
+// Ответил, но запустил что-то в фоне: занят, пока не придёт отметка о завершении.
+const journal = join(codex, "chat.jsonl");
+const started = (at) => JSON.stringify({ timestamp: new Date(at).toISOString(), toolUseResult: { backgroundTaskId: "b1" } }) + "\n";
+writeFileSync(journal, started(5000));
+let clockTime = 6000;
+const pending = createBackground(() => journal, () => clockTime);
+assert.equal(pending("chat", 0), 5000);
+assert.equal(pending("chat", 5001), 0); // запущено прошлым процессом чата
+clockTime = 5000 + BACKGROUND_LIMIT_MS;
+assert.equal(pending("chat", 0), 0); // слишком долго
+clockTime = 6000;
+pending.keep("chat"); // «ещё актуально»: отсчёт заново
+assert.equal(pending("chat", 0), 6000);
+const idleOnly = (pid) => pid === 2;
+assert.deepEqual(busyClaude(claude, idleOnly, () => 7).map((s) => [s.label, s.background]), [["без проекта · s2 (Claude)", 7]]);
+assert.deepEqual(busyClaude(claude, idleOnly, () => 0), []);
+const finishedNote = JSON.stringify({ type: "queue-operation", content: "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>" }) + "\n";
+appendFileSync(journal, finishedNote.slice(0, 20));
+assert.equal(pending("chat", 0), 6000); // строка ещё не дописана
+appendFileSync(journal, finishedNote.slice(20));
+assert.equal(pending("chat", 0), 0);
+appendFileSync(journal, started(5500));
+assert.equal(pending("chat", 0), 5500);
+pending.drop("chat"); // «не актуально»
+assert.equal(pending("chat", 0), 0);
 
 // 3. Ожидание: занято -> не трогаем; тихо и человек не у ПК -> предупреждаем, через минуту выполняем.
 let time = 0;
@@ -103,4 +130,59 @@ console.log("OK: все проверки прошли");
   assert.ok(!order.some((entry) => entry.startsWith("⏻")));
   mock.timers.reset();
   console.log("OK: сообщения перед сном");
+}
+
+// Задача в фоне дольше получаса: один вопрос, после «да» следующий ещё через полчаса.
+{
+  let at = ASK_MS - 1;
+  let task = { chat: "c", label: "L", since: 0 };
+  const questions = [];
+  const watcher = createWatcher({
+    busy: () => ["L"], idleMs: async () => 0, run: async () => {}, notify: async () => {},
+    background: () => [task], ask: async (_, minutes) => questions.push(minutes), now: () => at,
+  });
+  watcher.arm("shutdown");
+  await watcher.check();
+  assert.deepEqual(questions, []);
+  at = ASK_MS;
+  await watcher.check();
+  await watcher.check();
+  assert.deepEqual(questions, [30]);
+  task = { ...task, since: at };
+  await watcher.check();
+  at += ASK_MS;
+  await watcher.check();
+  assert.deepEqual(questions, [30, 30]);
+  watcher.disarm();
+  console.log("OK: вопрос о долгой задаче проверен");
+}
+
+// План переживает перезагрузку плагина, но не настоящее выключение; отмена и выполнение его стирают.
+{
+  let saved = null;
+  let at = 1000;
+  const ran = [];
+  const make = () => createWatcher({
+    busy: () => [], idleMs: async () => QUIET_MS, run: async (action) => ran.push(action), notify: async () => {},
+    remember: (plan) => (saved = plan), now: () => at,
+  });
+  const first = make();
+  first.arm("shutdown");
+  first.stop();
+  assert.deepEqual(saved, { action: "shutdown", dueAt: null, at: 1000 });
+  const second = make();
+  second.restore(saved);
+  assert.equal(second.state().armed, "shutdown");
+  await second.check();
+  at += QUIET_MS; await second.check();
+  at += WARNING_MS; await second.check();
+  assert.deepEqual([ran, saved], [["shutdown"], null]);
+  second.arm("sleep", 30);
+  second.disarm();
+  assert.equal(saved, null);
+  const plan = { action: "shutdown", dueAt: null, at: 5000 };
+  assert.equal(survives(plan, 9000, 0, 10_000), true);
+  assert.equal(survives(plan, 9000, 6000, 10_000), false); // Windows запустилась позже
+  assert.equal(survives(plan, 9000, 0, 9000 + 3 * 60_000), false); // долго не работал
+  console.log("OK: план переживает перезагрузку");
 }

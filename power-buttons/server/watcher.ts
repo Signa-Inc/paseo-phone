@@ -1,10 +1,17 @@
 // Отложенные действия: «когда все закончат» и «по таймеру».
 export type LaterAction = "sleep" | "hibernate" | "shutdown" | "lock" | "notify";
 export type Plan = { action: LaterAction; minutes: number | null };
+// Записанный план: перезагрузка плагина его не сбрасывает.
+export type SavedPlan = { action: LaterAction; dueAt: number | null; at: number };
 
 export const QUIET_MS = 5 * 60_000;
 export const WARNING_MS = 60_000; // за минуту предупреждаем: можно отменить
 export const CHECK_MS = 10_000;
+// Задача в фоне идёт дольше: спрашиваем, нужна ли она ещё.
+export const ASK_MS = 30 * 60_000;
+
+// Чат, из-за которого ждём только потому, что у него что-то идёт в фоне.
+export type Background = { chat: string; label: string; since: number };
 
 export const NAMES: Record<LaterAction, string> = {
   sleep: "сон",
@@ -19,10 +26,18 @@ type Sources = {
   idleMs: () => Promise<number>; // сколько не трогали мышь и клавиатуру
   run: (action: Exclude<LaterAction, "notify">) => Promise<unknown>;
   notify: (text: string) => Promise<unknown>;
+  background?: () => Background[];
+  ask?: (task: Background, minutes: number, action: LaterAction) => Promise<unknown>;
+  remember?: (plan: SavedPlan | null) => void;
   now?: () => number;
 };
 
-export function createWatcher({ busy, idleMs, run, notify, now = Date.now }: Sources) {
+// После настоящего выключения или сна план не возвращаем: иначе компьютер выключился бы сам на следующий день.
+const RELOAD_MS = 3 * 60_000;
+export const survives = (plan: SavedPlan, aliveAt: number, bootedAt: number, now: number) =>
+  now - aliveAt < RELOAD_MS && bootedAt < plan.at;
+
+export function createWatcher({ busy, idleMs, run, notify, background, ask, remember, now = Date.now }: Sources) {
   let plan: Plan | null = null;
   let dueAt: number | null = null; // для таймера
   let quietSince: number | null = null;
@@ -31,12 +46,28 @@ export function createWatcher({ busy, idleMs, run, notify, now = Date.now }: Sou
   let checking = false;
   let problem = "";
   const worked = new Set<string>(); // кто работал, пока мы ждали
+  const asked = new Map<string, number>(); // о какой задаче уже спросили
 
-  const disarm = () => {
+  const stop = () => {
     plan = null;
     dueAt = quietSince = fireAt = null;
     if (timer) clearInterval(timer);
     timer = null;
+  };
+
+  const disarm = () => {
+    if (plan) remember?.(null);
+    stop();
+  };
+
+  const begin = (action: LaterAction, minutes: number | null, due: number | null) => {
+    stop();
+    problem = "";
+    worked.clear();
+    asked.clear();
+    plan = { action, minutes };
+    dueAt = due;
+    timer = setInterval(check, CHECK_MS);
   };
 
   // Ошибка уведомления не должна мешать самому действию.
@@ -62,7 +93,22 @@ export function createWatcher({ busy, idleMs, run, notify, now = Date.now }: Sou
 
   const summary = () => (worked.size ? "\n\nРаботали:\n" + [...worked].join("\n") : "");
 
+  // Один вопрос на задачу. Ответили «актуально»: время начала сдвинется, и через полчаса спросим снова.
+  const askAbout = async (current: Plan) => {
+    for (const task of background?.() ?? []) {
+      if (now() - task.since < ASK_MS || asked.get(task.chat) === task.since) continue;
+      try {
+        await ask?.(task, Math.floor((now() - task.since) / 60_000), current.action);
+        asked.set(task.chat, task.since);
+      } catch (error) {
+        problem = "Telegram: " + (error instanceof Error ? error.message : String(error));
+      }
+    }
+  };
+
   const step = async (current: Plan) => {
+    if (dueAt === null) await askAbout(current);
+    if (plan !== current) return;
     const isReady = await ready(current);
     // Пока ждали ответа Windows, могли отменить или выбрать другое.
     if (plan !== current) return;
@@ -102,14 +148,14 @@ export function createWatcher({ busy, idleMs, run, notify, now = Date.now }: Sou
 
   return {
     arm(action: LaterAction, minutes: number | null = null) {
-      disarm();
-      problem = "";
-      worked.clear();
-      plan = { action, minutes };
-      dueAt = minutes === null ? null : now() + minutes * 60_000;
-      timer = setInterval(check, CHECK_MS);
+      const due = minutes === null ? null : now() + minutes * 60_000;
+      begin(action, minutes, due);
+      remember?.({ action, dueAt: due, at: now() });
     },
+    // Продолжить записанный план после перезагрузки плагина.
+    restore: (saved: SavedPlan) => begin(saved.action, null, saved.dueAt),
     disarm,
+    stop, // плагин выгружается: план остаётся записанным
     check,
     state: () => ({
       armed: plan?.action ?? null,
